@@ -1,17 +1,24 @@
 import os
-import json
 import random
 import asyncio
 import logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.error import Forbidden, TelegramError
+from upstash_redis import Redis
 
 # --- Configuration ---
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHANNEL_URL = "https://t.me/MY_SPORT_PICK"
 ADMIN_IDS = [8418353564, 2041265890, 8297728256]
-DB_FILE = "users.json"
+
+# Upstash Redis credentials (set these in Render Environment Variables)
+UPSTASH_URL = os.environ["UPSTASH_REDIS_REST_URL"]
+UPSTASH_TOKEN = os.environ["UPSTASH_REDIS_REST_TOKEN"]
+
+# Initialize Redis client
+redis = Redis(url=UPSTASH_URL, token=UPSTASH_TOKEN)
+USERS_KEY = "bot_users"
 
 # --- Promotional Reminder Messages ---
 REMINDER_MESSAGES = [
@@ -24,18 +31,16 @@ REMINDER_MESSAGES = [
 # Setup logging
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 
-# --- Database Helpers ---
-def load_users() -> set:
-    if os.path.exists(DB_FILE):
-        with open(DB_FILE, "r") as f:
-            return set(json.load(f))
-    return set()
+# --- Helper: Get all users from Upstash ---
+def get_all_users() -> list:
+    """Fetch all user IDs stored in the Redis set."""
+    members = redis.smembers(USERS_KEY)
+    return [int(uid) for uid in members] if members else []
 
-def save_users(users: set):
-    with open(DB_FILE, "w") as f:
-        json.dump(list(users), f)
-
-user_db = load_users()
+# --- Helper: Add a user to Upstash ---
+def add_user(user_id: int):
+    """Add a user ID to the Redis set."""
+    redis.sadd(USERS_KEY, user_id)
 
 # --- Keyboard Helper ---
 def get_join_keyboard():
@@ -51,13 +56,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_admin_panel(update, context)
         return
 
-    # Save normal users
-    if user_id not in user_db:
-        user_db.add(user_id)
-        save_users(user_db)
+    # Save normal users to Upstash
+    add_user(user_id)
 
     welcome_text = (
-        "👋 **Welcome to the Sports Predictions Bot!**\n\n"
+        "👋 **Welcome to My Sports Pick!**\n\n"
         "Get access to the best sport picks, guaranteed games, and daily wins.\n\n"
         "👇 **Click the button below to join our main channel!**"
     )
@@ -65,12 +68,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- Admin Commands ---
 async def show_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    total_users = len(user_db)
+    total_users = len(get_all_users())
     panel_text = (
         "🛠 **ADMIN CONTROL PANEL** 🛠\n\n"
         f"📊 **Total Users in Bot:** {total_users}\n\n"
         "📢 **How to Broadcast:**\n"
-        "Use the command `/broadcast <your message>` to send a message to all users."
+        "Reply to any message (text or photo) with `/broadcast` to send it to all users."
     )
     await update.message.reply_text(panel_text, parse_mode="Markdown")
 
@@ -82,25 +85,40 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⛔ You are not authorized to use this command.")
         return
 
-    # Get the message to broadcast
-    if not context.args:
-        await update.message.reply_text("Usage: `/broadcast Your message here`", parse_mode="Markdown")
+    # Check if the admin is replying to a message
+    if not update.message.reply_to_message:
+        await update.message.reply_text(
+            "Usage: Reply to the message (text or photo) you want to broadcast with `/broadcast`.",
+            parse_mode="Markdown"
+        )
         return
 
-    broadcast_message = " ".join(context.args)
+    target_message = update.message.reply_to_message
+    all_users = get_all_users()
     success_count = 0
     fail_count = 0
     
-    status_msg = await update.message.reply_text("⏳ Broadcasting started...")
+    status_msg = await update.message.reply_text(f"⏳ Broadcasting to {len(all_users)} users...")
 
-    for uid in list(user_db):
+    for uid in all_users:
         try:
-            await context.bot.send_message(
-                chat_id=uid, 
-                text=broadcast_message, 
-                reply_markup=get_join_keyboard(),
-                parse_mode="Markdown"
-            )
+            # If the original message contains a photo, send it as a photo broadcast
+            if target_message.photo:
+                await context.bot.send_photo(
+                    chat_id=uid,
+                    photo=target_message.photo[-1].file_id,
+                    caption=target_message.caption or "",
+                    reply_markup=get_join_keyboard(),
+                    parse_mode="Markdown"
+                )
+            # Otherwise, send it as a text broadcast
+            else:
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text=target_message.text or "No text provided.",
+                    reply_markup=get_join_keyboard(),
+                    parse_mode="Markdown"
+                )
             success_count += 1
             # Avoid hitting Telegram's rate limits (max ~30 msgs/sec)
             await asyncio.sleep(0.05) 
@@ -126,8 +144,9 @@ async def reminder_task(app: Application):
         
         logging.info("Starting 12-hour reminder broadcast...")
         message = random.choice(REMINDER_MESSAGES)
+        all_users = get_all_users()
         
-        for uid in list(user_db):
+        for uid in all_users:
             try:
                 await app.bot.send_message(
                     chat_id=uid,
@@ -153,7 +172,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("broadcast", broadcast))
 
-    print("🤖 Sports Channel Bot is running...")
+    print("🤖 My Sports Pick Bot is running with Upstash Redis...")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
