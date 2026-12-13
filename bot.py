@@ -1,68 +1,159 @@
 import os
-import httpx
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+import json
+import random
+import asyncio
+import logging
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.error import Forbidden, TelegramError
 
-# --- Environment variables (set these in Render) ---
+# --- Configuration ---
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-FOOTBALL_API_KEY = os.environ["FOOTBALL_API_KEY"]
+CHANNEL_URL = "https://t.me/MY_SPORT_PICK"
+ADMIN_IDS = [8418353564, 2041265890, 8297728256]
+DB_FILE = "users.json"
 
-# football-data.org base URL
-API_BASE = "https://api.football-data.org/v4"
-HEADERS = {"X-Auth-Token": FOOTBALL_API_KEY}
+# --- Promotional Reminder Messages ---
+REMINDER_MESSAGES = [
+    "🔥 **Looking for guaranteed wins today?** 🔥\n\nJoin our main channel for the best sport picks and expert analysis. Don't miss out!",
+    "🏆 **Stop losing, start winning!** 🏆\n\nGet our VIP guaranteed games directly in our channel. Click below to join now!",
+    "⚡ **Daily Winning Picks!** ⚡\n\nOur experts have analyzed today's matches. Join the channel to get the best sport picks!",
+    "💰 **Ready to win big?** 💰\n\nClick the button below to join our main channel for exclusive sports predictions, guaranteed games, and massive wins!"
+]
 
-# --- Helper: fetch upcoming matches for a competition ---
-async def fetch_matches(competition_code: str = "PL"):
-    """Fetch next 5 matches for a competition (PL = Premier League)."""
-    url = f"{API_BASE}/competitions/{competition_code}/matches?status=SCHEDULED"
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(url, headers=HEADERS, timeout=15)
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        matches = data.get("matches", [])[:5]  # first 5
-        return matches
+# Setup logging
+logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 
-# --- Telegram handlers ---
+# --- Database Helpers ---
+def load_users() -> set:
+    if os.path.exists(DB_FILE):
+        with open(DB_FILE, "r") as f:
+            return set(json.load(f))
+    return set()
+
+def save_users(users: set):
+    with open(DB_FILE, "w") as f:
+        json.dump(list(users), f)
+
+user_db = load_users()
+
+# --- Keyboard Helper ---
+def get_join_keyboard():
+    keyboard = [[InlineKeyboardButton("🔥 JOIN CHANNEL FOR VIP PICKS 🔥", url=CHANNEL_URL)]]
+    return InlineKeyboardMarkup(keyboard)
+
+# --- User Commands ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "⚽ *Sports Bot ready!*\n"
-        "Use /fixtures to see upcoming Premier League matches.\n"
-        "Use /help for commands.",
+    user_id = update.effective_user.id
+    
+    # Check if the user is an admin
+    if user_id in ADMIN_IDS:
+        await show_admin_panel(update, context)
+        return
+
+    # Save normal users
+    if user_id not in user_db:
+        user_db.add(user_id)
+        save_users(user_db)
+
+    welcome_text = (
+        "👋 **Welcome to the Sports Predictions Bot!**\n\n"
+        "Get access to the best sport picks, guaranteed games, and daily wins.\n\n"
+        "👇 **Click the button below to join our main channel!**"
+    )
+    await update.message.reply_text(welcome_text, reply_markup=get_join_keyboard(), parse_mode="Markdown")
+
+# --- Admin Commands ---
+async def show_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    total_users = len(user_db)
+    panel_text = (
+        "🛠 **ADMIN CONTROL PANEL** 🛠\n\n"
+        f"📊 **Total Users in Bot:** {total_users}\n\n"
+        "📢 **How to Broadcast:**\n"
+        "Use the command `/broadcast <your message>` to send a message to all users."
+    )
+    await update.message.reply_text(panel_text, parse_mode="Markdown")
+
+async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    
+    # Security check
+    if user_id not in ADMIN_IDS:
+        await update.message.reply_text("⛔ You are not authorized to use this command.")
+        return
+
+    # Get the message to broadcast
+    if not context.args:
+        await update.message.reply_text("Usage: `/broadcast Your message here`", parse_mode="Markdown")
+        return
+
+    broadcast_message = " ".join(context.args)
+    success_count = 0
+    fail_count = 0
+    
+    status_msg = await update.message.reply_text("⏳ Broadcasting started...")
+
+    for uid in list(user_db):
+        try:
+            await context.bot.send_message(
+                chat_id=uid, 
+                text=broadcast_message, 
+                reply_markup=get_join_keyboard(),
+                parse_mode="Markdown"
+            )
+            success_count += 1
+            # Avoid hitting Telegram's rate limits (max ~30 msgs/sec)
+            await asyncio.sleep(0.05) 
+        except Forbidden:
+            # User blocked the bot
+            fail_count += 1
+        except TelegramError:
+            fail_count += 1
+
+    await status_msg.edit_text(
+        f"✅ **Broadcast Completed!**\n\n"
+        f"Successful: {success_count}\n"
+        f"Failed (Blocked/Deleted): {fail_count}",
         parse_mode="Markdown"
     )
 
-async def fixtures(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Fetching upcoming matches… ⏳")
-    matches = await fetch_matches("PL")
-    if not matches:
-        await update.message.reply_text("Could not fetch matches. Check API key or try later.")
-        return
+# --- 12-Hour Background Reminder System ---
+async def reminder_task(app: Application):
+    """Runs in the background, sending a message every 12 hours."""
+    while True:
+        # Wait 12 hours (12 * 60 * 60 seconds)
+        await asyncio.sleep(12 * 60 * 60)
+        
+        logging.info("Starting 12-hour reminder broadcast...")
+        message = random.choice(REMINDER_MESSAGES)
+        
+        for uid in list(user_db):
+            try:
+                await app.bot.send_message(
+                    chat_id=uid,
+                    text=message,
+                    reply_markup=get_join_keyboard(),
+                    parse_mode="Markdown"
+                )
+                await asyncio.sleep(0.05) # Anti-spam delay
+            except Exception as e:
+                logging.error(f"Failed to send reminder to {uid}: {e}")
+                
+        logging.info("12-hour reminder broadcast completed.")
 
-    lines = ["*Upcoming Premier League matches:*\n"]
-    for m in matches:
-        home = m["homeTeam"]["name"]
-        away = m["awayTeam"]["name"]
-        utc_date = m["utcDate"][:16].replace("T", " ")
-        lines.append(f"• {home} vs {away} — {utc_date} UTC")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+# --- Application Setup ---
+async def post_init(app: Application):
+    """Starts the background reminder loop when the bot boots up."""
+    app.create_task(reminder_task(app))
 
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "/start – welcome\n"
-        "/fixtures – next 5 Premier League matches\n"
-        "/help – this message"
-    )
-
-# --- Main entry point ---
 def main():
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_TOKEN).post_init(post_init).build()
 
+    # Commands
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("fixtures", fixtures))
-    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("broadcast", broadcast))
 
-    print("🤖 Bot started – polling…")
+    print("🤖 Sports Channel Bot is running...")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
