@@ -10,6 +10,8 @@ from upstash_redis import Redis
 # --- Configuration ---
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHANNEL_URL = "https://t.me/MY_SPORT_PICK"
+WEBSITE_URL = "https://whop.com/mysportpick/mysportpick/"
+DISCORD_URL = "https://discord.gg/mysportpick"
 ADMIN_IDS = [8418353564, 2041265890, 8297728256]
 
 # Upstash Redis credentials (set these in Render Environment Variables)
@@ -25,10 +27,10 @@ USERS_KEY = "bot_users"
 
 # --- Promotional Reminder Messages ---
 REMINDER_MESSAGES = [
-    "🔥 **Looking for guaranteed wins today?** 🔥\n\nJoin our main channel for the best sport picks and expert analysis. Don't miss out!",
-    "🏆 **Stop losing, start winning!** 🏆\n\nGet our VIP guaranteed games directly in our channel. Click below to join now!",
-    "⚡ **Daily Winning Picks!** ⚡\n\nOur experts have analyzed today's matches. Join the channel to get the best sport picks!",
-    "💰 **Ready to win big?** 💰\n\nClick the button below to join our main channel for exclusive sports predictions, guaranteed games, and massive wins!"
+    "🔥 **Looking for guaranteed wins today?** 🔥\n\nJoin our platforms for the best sport picks and expert analysis. Don't miss out!",
+    "🏆 **Stop losing, start winning!** 🏆\n\nGet our VIP guaranteed games directly through our channel, website, or Discord. Click below!",
+    "⚡ **Daily Winning Picks!** ⚡\n\nOur experts have analyzed today's matches. Join our platforms to get the best sport picks!",
+    "💰 **Ready to win big?** 💰\n\nClick the buttons below to access exclusive sports predictions, guaranteed games, and massive wins!"
 ]
 
 # Setup logging
@@ -53,8 +55,15 @@ def add_user(user_id: int):
         logger.error(f"Redis error in add_user: {e}")
 
 # --- Keyboard Helper ---
-def get_join_keyboard():
-    keyboard = [[InlineKeyboardButton("🔥 JOIN CHANNEL FOR VIP PICKS 🔥", url=CHANNEL_URL)]]
+def get_main_keyboard():
+    """Creates the main inline keyboard with Channel, Website, and Discord links."""
+    keyboard = [
+        [InlineKeyboardButton("🔥 JOIN TELEGRAM CHANNEL 🔥", url=CHANNEL_URL)],
+        [
+            InlineKeyboardButton("🌐 Visit Website", url=WEBSITE_URL),
+            InlineKeyboardButton("💬 Join Discord", url=DISCORD_URL)
+        ]
+    ]
     return InlineKeyboardMarkup(keyboard)
 
 # --- Error Handler ---
@@ -77,9 +86,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     welcome_text = (
         "👋 **Welcome to My Sports Pick!**\n\n"
         "Get access to the best sport picks, guaranteed games, and daily wins.\n\n"
-        "👇 **Click the button below to join our main channel!**"
+        "👇 **Click the buttons below to connect with us everywhere!**"
     )
-    await update.message.reply_text(welcome_text, reply_markup=get_join_keyboard(), parse_mode="Markdown")
+    await update.message.reply_text(welcome_text, reply_markup=get_main_keyboard(), parse_mode="Markdown")
 
 # --- Admin Commands ---
 async def show_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -128,7 +137,7 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     chat_id=uid,
                     photo=target_message.photo[-1].file_id,
                     caption=target_message.caption or "",
-                    reply_markup=get_join_keyboard(),
+                    reply_markup=get_main_keyboard(),
                     parse_mode="Markdown"
                 )
             # Otherwise, send it as a text broadcast
@@ -136,7 +145,7 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_message(
                     chat_id=uid,
                     text=target_message.text or "No text provided.",
-                    reply_markup=get_join_keyboard(),
+                    reply_markup=get_main_keyboard(),
                     parse_mode="Markdown"
                 )
             success_count += 1
@@ -172,7 +181,7 @@ async def reminder_task(app: Application):
                 await app.bot.send_message(
                     chat_id=uid,
                     text=message,
-                    reply_markup=get_join_keyboard(),
+                    reply_markup=get_main_keyboard(),
                     parse_mode="Markdown"
                 )
                 await asyncio.sleep(0.05) # Anti-spam delay
