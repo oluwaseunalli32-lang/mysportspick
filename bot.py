@@ -3,7 +3,7 @@ import random
 import asyncio
 import logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CommandHandler, ContextTypes
 from telegram.error import Forbidden, TelegramError
 from upstash_redis import Redis
 
@@ -18,6 +18,9 @@ UPSTASH_TOKEN = os.environ["UPSTASH_REDIS_REST_TOKEN"]
 
 # Initialize Redis client
 redis = Redis(url=UPSTASH_URL, token=UPSTASH_TOKEN)
+# Workaround to prevent the format_response traceback error
+redis.format_return = False 
+
 USERS_KEY = "bot_users"
 
 # --- Promotional Reminder Messages ---
@@ -30,22 +33,34 @@ REMINDER_MESSAGES = [
 
 # Setup logging
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-# --- Helper: Get all users from Upstash ---
+# --- Database Helpers ---
 def get_all_users() -> list:
     """Fetch all user IDs stored in the Redis set."""
-    members = redis.smembers(USERS_KEY)
-    return [int(uid) for uid in members] if members else []
+    try:
+        members = redis.smembers(USERS_KEY)
+        return [int(uid) for uid in members] if members else []
+    except Exception as e:
+        logger.error(f"Redis error in get_all_users: {e}")
+        return []
 
-# --- Helper: Add a user to Upstash ---
 def add_user(user_id: int):
     """Add a user ID to the Redis set."""
-    redis.sadd(USERS_KEY, user_id)
+    try:
+        redis.sadd(USERS_KEY, user_id)
+    except Exception as e:
+        logger.error(f"Redis error in add_user: {e}")
 
 # --- Keyboard Helper ---
 def get_join_keyboard():
     keyboard = [[InlineKeyboardButton("🔥 JOIN CHANNEL FOR VIP PICKS 🔥", url=CHANNEL_URL)]]
     return InlineKeyboardMarkup(keyboard)
+
+# --- Error Handler ---
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log the error to prevent the bot from crashing."""
+    logger.error("Exception while handling an update:", exc_info=context.error)
 
 # --- User Commands ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -95,6 +110,11 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     target_message = update.message.reply_to_message
     all_users = get_all_users()
+    
+    if not all_users:
+        await update.message.reply_text("❌ No users found in the database.")
+        return
+
     success_count = 0
     fail_count = 0
     
@@ -125,7 +145,8 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Forbidden:
             # User blocked the bot
             fail_count += 1
-        except TelegramError:
+        except Exception as e:
+            logger.error(f"Broadcast error for {uid}: {e}")
             fail_count += 1
 
     await status_msg.edit_text(
@@ -142,7 +163,7 @@ async def reminder_task(app: Application):
         # Wait 12 hours (12 * 60 * 60 seconds)
         await asyncio.sleep(12 * 60 * 60)
         
-        logging.info("Starting 12-hour reminder broadcast...")
+        logger.info("Starting 12-hour reminder broadcast...")
         message = random.choice(REMINDER_MESSAGES)
         all_users = get_all_users()
         
@@ -156,9 +177,9 @@ async def reminder_task(app: Application):
                 )
                 await asyncio.sleep(0.05) # Anti-spam delay
             except Exception as e:
-                logging.error(f"Failed to send reminder to {uid}: {e}")
+                logger.error(f"Failed to send reminder to {uid}: {e}")
                 
-        logging.info("12-hour reminder broadcast completed.")
+        logger.info("12-hour reminder broadcast completed.")
 
 # --- Application Setup ---
 async def post_init(app: Application):
@@ -168,11 +189,14 @@ async def post_init(app: Application):
 def main():
     app = Application.builder().token(TELEGRAM_TOKEN).post_init(post_init).build()
 
+    # Register Error Handler
+    app.add_error_handler(error_handler)
+
     # Commands
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("broadcast", broadcast))
 
-    print("🤖 My Sports Pick Bot is running with Upstash Redis...")
+    logger.info("🤖 My Sports Pick Bot is running with Upstash Redis...")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
